@@ -1,0 +1,179 @@
+name: Update TODO README
+
+on:
+  push:
+    branches:
+      - dev
+
+permissions:
+  contents: write
+
+jobs:
+  update-readme:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout dev branch
+        uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Fetch main branch
+        run: git fetch origin main:refs/remotes/origin/main --depth=200
+
+      - name: Update README TODO section
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import difflib
+          import io
+          import re
+          import subprocess
+          import tokenize
+          from pathlib import Path
+
+          readme_path = Path('README.md')
+          text = readme_path.read_text(encoding='utf-8')
+          lines = text.splitlines()
+
+          title = '### 📝 Complete TODO List'
+          title_idx = next(i for i, line in enumerate(lines) if line.strip() == title)
+          end_idx = next(
+              i for i in range(title_idx + 1, len(lines))
+              if lines[i].startswith('## ')
+          )
+
+          item_re = re.compile(
+              r'^- \[ \] \*\*(?P<path>.+?):(?P<line>\d+)\*\* - (?P<desc>.*)$'
+          )
+          entries = {}
+          for line in lines[title_idx + 1:end_idx]:
+              match = item_re.match(line)
+              if match:
+                  entries.setdefault(match.group('path'), []).append(
+                      [int(match.group('line')), match.group('desc').rstrip()]
+                  )
+
+          def parse_comment_tokens(readline):
+              todos = []
+              for token in tokenize.generate_tokens(readline):
+                  if token.type == tokenize.COMMENT and 'TODO' in token.string:
+                      body = token.string[1:].strip()
+                      if body.startswith('TODO'):
+                          body = body[4:].strip()
+                      if body.startswith(':'):
+                          body = body[1:].strip()
+                      todos.append((token.start[0], body))
+              return todos
+
+          def parse_file(path):
+              try:
+                  with tokenize.open(path) as handle:
+                      return parse_comment_tokens(handle.readline)
+              except Exception as exc:
+                  print(f'WARN could not parse {path}: {exc}')
+                  return []
+
+          def parse_git_show(spec):
+              try:
+                  data = subprocess.check_output(
+                      ['git', 'show', spec], stderr=subprocess.STDOUT
+                  )
+                  return parse_comment_tokens(
+                      io.StringIO(data.decode('utf-8')).readline
+                  )
+              except subprocess.CalledProcessError as exc:
+                  print(f'WARN could not show {spec}: {exc.output.decode("utf-8", "replace")}')
+                  return []
+
+          all_py = subprocess.check_output(
+              ['git', 'ls-files', '*.py'], text=True
+          ).splitlines()
+          scanned_todos = 0
+          for path in all_py:
+              scanned_todos += len(parse_file(path))
+          print(f'Scanned {len(all_py)} tracked .py files; found {scanned_todos} TODO comments.')
+
+          changed = subprocess.check_output(
+              ['git', 'diff', '--name-only', 'origin/main...HEAD', '--', '*.py'],
+              text=True
+          ).splitlines()
+          changed = [path for path in changed if path.endswith('.py')]
+          print('Changed Python files vs main:', changed)
+
+          for path in changed:
+              old_todos = parse_git_show(f'origin/main:{path}')
+              new_todos = parse_file(path)
+              print(f'{path}: {len(old_todos)} main TODOs -> {len(new_todos)} dev TODOs')
+
+              old_descs = [desc for _, desc in old_todos]
+              new_descs = [desc for _, desc in new_todos]
+              matcher = difflib.SequenceMatcher(None, old_descs, new_descs, autojunk=False)
+              items = entries.setdefault(path, [])
+
+              for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+                  if tag == 'equal':
+                      for old_index, new_index in zip(range(i1, i2), range(j1, j2)):
+                          old_line, old_desc = old_todos[old_index]
+                          new_line, new_desc = new_todos[new_index]
+                          for item in items:
+                              if item[0] == old_line and item[1] == old_desc:
+                                  item[0] = new_line
+                                  break
+                          else:
+                              items.append([new_line, new_desc])
+                  elif tag == 'delete':
+                      for old_index in range(i1, i2):
+                          old_line, old_desc = old_todos[old_index]
+                          items[:] = [
+                              item for item in items
+                              if not (item[0] == old_line and item[1] == old_desc)
+                          ]
+                  elif tag == 'insert':
+                      for new_index in range(j1, j2):
+                          new_line, new_desc = new_todos[new_index]
+                          items.append([new_line, new_desc])
+                  else:
+                      for old_index in range(i1, i2):
+                          old_line, old_desc = old_todos[old_index]
+                          items[:] = [
+                              item for item in items
+                              if not (item[0] == old_line and item[1] == old_desc)
+                          ]
+                      for new_index in range(j1, j2):
+                          new_line, new_desc = new_todos[new_index]
+                          items.append([new_line, new_desc])
+
+          all_entries = []
+          for path, items in entries.items():
+              for line, desc in items:
+                  all_entries.append((path, int(line), desc))
+          all_entries.sort(key=lambda item: (item[0], item[1]))
+
+          new_block = ['']
+          for path, line, desc in all_entries:
+              new_block.append(f'- [ ] **{path}:{line}** - {desc}')
+          new_block.append('')
+
+          updated_lines = lines[:title_idx + 1] + new_block + lines[end_idx:]
+          readme_path.write_text('\n'.join(updated_lines) + '\n', encoding='utf-8')
+          print(f'Wrote {len(all_entries)} README TODO entries.')
+          PY
+
+      - name: Commit README update and remove temporary workflow
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md
+          git rm -f .github/workflows/update-todo-readme.yml
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+          git commit -m "docs: update TODO list for dev implementation"
+          git push origin HEAD:dev
+
+      - name: Delete temporary branch
+        if: always()
+        run: git push origin --delete todo-update-temp || true
