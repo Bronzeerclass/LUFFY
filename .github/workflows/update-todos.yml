@@ -1,0 +1,119 @@
+name: Update TODO list
+
+on:
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: Commit and push the generated README update
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  update-todos:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+          fetch-depth: 0
+
+      - name: Regenerate TODO entries for main-to-dev changed Python files
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          git fetch origin main:refs/remotes/origin/main
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import subprocess
+          import tokenize
+
+          root = Path.cwd()
+          readme_path = root / "README.md"
+          text = readme_path.read_text(encoding="utf-8")
+          heading = "### 📝 Complete TODO List"
+          start = text.index(heading)
+          end = text.index("## 🤝 Contributing", start)
+          head = text[:start]
+          tail = text[end:]
+
+          entry_re = re.compile(
+              r"^- \[ \] \*\*(?P<path>.+?):(?P<line>\d+)\*\* - (?P<desc>.*)$"
+          )
+          entries = []
+          for raw_line in text[start:end].splitlines():
+              match = entry_re.match(raw_line)
+              if match:
+                  entries.append((
+                      match.group("path"),
+                      int(match.group("line")),
+                      match.group("desc"),
+                  ))
+
+          changed = subprocess.check_output(
+              ["git", "diff", "--name-only", "origin/main...HEAD"], text=True
+          ).splitlines()
+          changed_py = {path for path in changed if path.endswith(".py")}
+          print("Changed Python files:", sorted(changed_py))
+
+          kept = [entry for entry in entries if entry[0] not in changed_py]
+          removed = [entry for entry in entries if entry[0] in changed_py]
+          print("Baseline entries:", len(entries))
+          print("Removed entries:")
+          for entry in removed:
+              print("  ", entry)
+
+          all_py = sorted(
+              path for path in root.rglob("*.py") if ".git" not in path.parts
+          )
+          print("Scanned Python files:", len(all_py))
+
+          generated = []
+          for path in all_py:
+              rel = path.relative_to(root).as_posix()
+              if rel not in changed_py:
+                  continue
+              with tokenize.open(path) as source:
+                  tokens = tokenize.generate_tokens(source.readline)
+                  for token in tokens:
+                      if token.type != tokenize.COMMENT or "TODO" not in token.string:
+                          continue
+                      match = re.match(r"#\s*TODO\s*:?\s*(.*)$", token.string)
+                      if not match:
+                          continue
+                      description = match.group(1).strip()
+                      generated.append((rel, token.start[0], description))
+
+          print("Generated entries for changed files:")
+          for entry in generated:
+              print("  ", entry)
+
+          entries = kept + generated
+          entries.sort(key=lambda entry: (entry[0], entry[1]))
+          lines = [heading, ""]
+          for path, line, description in entries:
+              lines.append(f"- [ ] **{path}:{line}** - {description}")
+          section = "\n".join(lines) + "\n\n"
+          updated = head + section + tail
+          readme_path.write_text(updated, encoding="utf-8")
+          print("Final entries:", len(entries))
+          PY
+
+          git diff -- README.md
+          if [ "$COMMIT" = "true" ]; then
+            if git diff --quiet -- README.md; then
+              echo "README is already up to date"
+              exit 0
+            fi
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add README.md
+            git commit -m "docs: update TODO list after dev implementations"
+            git push origin dev
+          else
+            echo "Dry run only; set commit=true to push the README update."
+          fi
